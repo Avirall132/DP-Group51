@@ -1,0 +1,303 @@
+// NeedleCtrl: two lead-screw steppers on ESP32-S3 (TMC2208/2209 + TB6600), controlled over WiFi.
+//
+// Same motion code and HTTP API as before (/move /stop /zero /status), plus:
+//   /        -> the full CAD visualization (embedded in viz_page.h, gzip-compressed)
+//   /basic   -> the original simple control page
+//   CORS headers on the API so other pages can also read /status
+//
+// Use: join WiFi "NeedleCtrl" on a laptop OR phone, open http://192.168.4.1
+// Position 0 = fully retracted (home). Positive movement = insert.
+//
+// After editing visualization.html run:  python tools/make_page_header.py   (then re-upload)
+
+#include <Arduino.h>
+#include <WiFi.h>
+#include <WebServer.h>
+#include "viz_page.h"
+
+const bool USE_STA = false;
+const char* STA_SSID = "YourWiFi";
+const char* STA_PASS = "YourPassword";
+const char* AP_SSID  = "NeedleCtrl";
+const char* AP_PASS  = "needle1234";   // at least 8 characters
+
+const int   TMC_MICROSTEPS = 16;       // MS1/MS2 both tied to 3V3
+const int   TB_MICROSTEPS  = 16;       // MUST match the TB6600 DIP switches
+const float TMC_LEAD_MM    = 8.0;      // motor 1 lead screw travel per revolution
+const float TB_LEAD_MM     = 8.0;      // motor 2 lead screw travel per revolution
+const float MAX_SPEED_MM_S = 10.0;
+const float DEFAULT_SPEED  = 2.0;
+const int MS1_PIN = 10;
+const int MS2_PIN = 11;
+
+struct Axis {
+  int stepPin;
+  int dirPin;
+  int enPin;                  // -1 = no enable pin
+  int limitPin;
+  bool useLimit;              // set true once a limit switch is wired (pressed = LOW)
+  float stepsPerMm;
+  float maxTravelMm;          // software limit from home
+  bool insertDirHigh;         // flip if this axis moves the wrong way
+  unsigned int pulseUs;       // step pulse high time
+  unsigned int dirSetupUs;    // wait after changing direction
+  float maxRate;              // max steps per second for this driver
+  volatile long pos;          // current position in steps
+  volatile long target;       // target position in steps
+  volatile unsigned long interval;  // microseconds between steps
+  unsigned long lastStep;
+  int lastDir;
+};
+
+Axis axes[2] = {
+  // step dir en limit useLimit stepsPerMm                                 maxTravel insertDirHigh pulse dirSetup maxRate  pos target interval lastStep lastDir
+  {  4,   5,  6,  8,  false,   (200.0f * TMC_MICROSTEPS) / TMC_LEAD_MM,    50.0f,    true,         5,    5,       20000.0f, 0,  0,     1250,    0,       -1 },
+  { 15,   7, -1,  9,  false,   (200.0f * TB_MICROSTEPS)  / TB_LEAD_MM,     50.0f,    true,         20,   50,      10000.0f, 0,  0,     1250,    0,       -1 }
+};
+
+WebServer server(80);
+
+// The original simple page, kept at /basic
+const char PAGE[] PROGMEM = R"rawliteral(
+<!DOCTYPE html><html><head>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Needle Control</title>
+<style>
+body{font-family:sans-serif;max-width:460px;margin:20px auto;padding:0 12px}
+h2{margin-bottom:4px}
+.panel{border:1px solid #ccc;border-radius:8px;padding:10px;margin:12px 0}
+.pos{font-size:1.8em;margin:6px 0}
+label{display:block;margin-top:8px}
+input{width:100%;padding:8px;font-size:1em;box-sizing:border-box}
+button{padding:12px;font-size:1em;margin:4px 0;width:100%;border:0;border-radius:6px}
+.row{display:flex;gap:6px}
+.go{background:#2e7d32;color:#fff}.back{background:#1565c0;color:#fff}
+.stop{background:#c62828;color:#fff;font-weight:bold}
+.zero{background:#eee}
+</style></head><body>
+<h2>Needle Control</h2>
+<a href="/">Open the CAD visualization</a>
+<button class="stop" onclick="fetch('/stop?axis=0')">STOP ALL</button>
+<div id="panels"></div>
+<script>
+function panel(a,name){
+  return '<div class="panel"><h3>Motor '+a+' ('+name+')</h3>'+
+  '<div class="pos">Position: <span id="pos'+a+'">0.00</span> mm</div>'+
+  '<div id="state'+a+'">Idle</div>'+
+  '<label>Distance (mm)<input id="mm'+a+'" type="number" step="0.1" value="5"></label>'+
+  '<label>Speed (mm/s)<input id="spd'+a+'" type="number" step="0.1" value="2"></label>'+
+  '<div class="row"><button class="go" onclick="mv('+a+',1)">Insert</button>'+
+  '<button class="back" onclick="mv('+a+',-1)">Retract</button></div>'+
+  '<div class="row"><button onclick="jog('+a+',-1)">Jog -1 mm</button>'+
+  '<button onclick="jog('+a+',1)">Jog +1 mm</button></div>'+
+  '<button class="stop" onclick="fetch(\'/stop?axis='+a+'\')">STOP motor '+a+'</button>'+
+  '<button class="zero" onclick="zero('+a+')">Set current position as zero</button></div>';
+}
+document.getElementById('panels').innerHTML = panel(1,'TMC')+panel(2,'TB6600');
+function val(id,def){var v=parseFloat(document.getElementById(id).value);return isNaN(v)?def:v;}
+function mv(a,d){
+  var mm=Math.abs(val('mm'+a,0));
+  var s=val('spd'+a,1);
+  fetch('/move?axis='+a+'&mm='+(d*mm)+'&speed='+s);
+}
+function jog(a,d){
+  fetch('/move?axis='+a+'&mm='+d+'&speed='+val('spd'+a,1));
+}
+function zero(a){
+  fetch('/zero?axis='+a).then(r=>r.text()).then(t=>{if(t!='OK')alert(t)});
+}
+setInterval(function(){
+  fetch('/status').then(r=>r.json()).then(j=>{
+    for(var a=1;a<=2;a++){
+      document.getElementById('pos'+a).textContent=j['p'+a].toFixed(2);
+      document.getElementById('state'+a).textContent=j['m'+a]?'Moving':'Idle';
+    }
+  }).catch(function(){});
+},400);
+</script></body></html>
+)rawliteral";
+
+// Returns 0 or 1 for axis=1 or 2, -1 for invalid
+int axisIndex() {
+  if (!server.hasArg("axis")) return -1;
+  int a = server.arg("axis").toInt();
+  if (a < 1 || a > 2) return -1;
+  return a - 1;
+}
+
+// Lets a page loaded from somewhere else (e.g. a file on your laptop) read the replies
+void cors() {
+  server.sendHeader("Access-Control-Allow-Origin", "*");
+  server.sendHeader("Cache-Control", "no-store");
+}
+
+// The CAD visualization (gzip-compressed, decompressed by the browser)
+void handleRoot() {
+  server.sendHeader("Content-Encoding", "gzip");
+  server.sendHeader("Cache-Control", "no-cache");
+  server.send_P(200, "text/html", (PGM_P)VIZ_GZ, VIZ_GZ_LEN);
+}
+
+void handleBasic() {
+  server.send_P(200, "text/html", PAGE);
+}
+
+void handleMove() {
+  cors();
+  int i = axisIndex();
+  if (i < 0 || !server.hasArg("mm")) {
+    server.send(400, "text/plain", "bad request");
+    return;
+  }
+  Axis &a = axes[i];
+  float mm = server.arg("mm").toFloat();
+  float spd = server.hasArg("speed") ? server.arg("speed").toFloat() : DEFAULT_SPEED;
+  spd = constrain(spd, 0.05f, MAX_SPEED_MM_S);
+
+  float rate = spd * a.stepsPerMm;          // steps per second
+  if (rate > a.maxRate) rate = a.maxRate;
+
+  long maxSteps = lround(a.maxTravelMm * a.stepsPerMm);
+  long t = a.pos + lround(mm * a.stepsPerMm);
+  t = constrain(t, 0L, maxSteps);
+
+  a.interval = (unsigned long)(1000000.0f / rate);
+  a.target = t;
+  server.send(200, "text/plain", "OK");
+}
+
+// axis=0 (or missing) stops both motors
+void handleStop() {
+  cors();
+  int a = server.hasArg("axis") ? server.arg("axis").toInt() : 0;
+  for (int i = 0; i < 2; i++) {
+    if (a == 0 || a == i + 1) axes[i].target = axes[i].pos;
+  }
+  server.send(200, "text/plain", "OK");
+}
+
+void handleZero() {
+  cors();
+  int i = axisIndex();
+  if (i < 0) {
+    server.send(400, "text/plain", "bad request");
+    return;
+  }
+  if (axes[i].pos != axes[i].target) {
+    server.send(200, "text/plain", "Stop the motor first");
+    return;
+  }
+  axes[i].pos = 0;
+  axes[i].target = 0;
+  server.send(200, "text/plain", "OK");
+}
+
+void handleStatus() {
+  cors();
+  char buf[160];
+  snprintf(buf, sizeof(buf),
+           "{"p1":%.3f,"m1":%s,"p2":%.3f,"m2":%s}",
+           axes[0].pos / axes[0].stepsPerMm, (axes[0].pos != axes[0].target) ? "true" : "false",
+           axes[1].pos / axes[1].stepsPerMm, (axes[1].pos != axes[1].target) ? "true" : "false");
+  server.send(200, "application/json", buf);
+}
+
+// Web server runs on core 0 so it never disturbs the step timing on core 1
+void webTask(void* param) {
+  for (;;) {
+    server.handleClient();
+    delay(2);
+  }
+}
+
+// Does at most one step for this axis if it's time
+void stepAxis(Axis &a) {
+  long pos = a.pos;
+  long tgt = a.target;
+  if (pos == tgt) return;
+
+  unsigned long now = micros();
+  if (now - a.lastStep < a.interval) return;
+  a.lastStep = now;
+
+  bool forward = tgt > pos;
+
+  // Home limit switch: stop and zero when retracting into it
+  if (a.useLimit && !forward && digitalRead(a.limitPin) == LOW) {
+    a.pos = 0;
+    a.target = 0;
+    return;
+  }
+
+  int dir = (forward == a.insertDirHigh) ? HIGH : LOW;
+  if (dir != a.lastDir) {
+    digitalWrite(a.dirPin, dir);
+    delayMicroseconds(a.dirSetupUs);
+    a.lastDir = dir;
+  }
+
+  digitalWrite(a.stepPin, HIGH);
+  delayMicroseconds(a.pulseUs);
+  digitalWrite(a.stepPin, LOW);
+  a.pos = forward ? pos + 1 : pos - 1;
+}
+
+void setup() {
+  Serial.begin(115200);
+  pinMode(MS1_PIN, OUTPUT);
+  pinMode(MS2_PIN, OUTPUT);
+  digitalWrite(MS1_PIN, HIGH);   // MS1 level
+  digitalWrite(MS2_PIN, HIGH);   // MS2 level   (HIGH + HIGH = 1/16 on both chips)
+  for (int i = 0; i < 2; i++) {
+    pinMode(axes[i].stepPin, OUTPUT);
+    pinMode(axes[i].dirPin, OUTPUT);
+    digitalWrite(axes[i].stepPin, LOW);
+    digitalWrite(axes[i].dirPin, LOW);
+    if (axes[i].enPin >= 0) {
+      pinMode(axes[i].enPin, OUTPUT);
+      digitalWrite(axes[i].enPin, LOW);   // LOW = TMC driver enabled
+    }
+    if (axes[i].useLimit) pinMode(axes[i].limitPin, INPUT_PULLUP);
+  }
+
+  if (USE_STA) {
+    WiFi.mode(WIFI_STA);
+    WiFi.begin(STA_SSID, STA_PASS);
+    Serial.print("Connecting");
+    while (WiFi.status() != WL_CONNECTED) {
+      delay(500);
+      Serial.print(".");
+    }
+    Serial.print("
+Open http://");
+    Serial.println(WiFi.localIP());
+  } else {
+    WiFi.mode(WIFI_AP);
+    WiFi.softAP(AP_SSID, AP_PASS);
+    Serial.print("Connect to WiFi '");
+    Serial.print(AP_SSID);
+    Serial.print("' then open http://");
+    Serial.println(WiFi.softAPIP());
+  }
+  WiFi.setSleep(false);
+
+  server.on("/", handleRoot);
+  server.on("/basic", handleBasic);
+  server.on("/move", handleMove);
+  server.on("/stop", handleStop);
+  server.on("/zero", handleZero);
+  server.on("/status", handleStatus);
+  server.begin();
+
+  xTaskCreatePinnedToCore(webTask, "web", 8192, NULL, 1, NULL, 0);
+}
+
+// Stepping for both motors runs here (core 1)
+void loop() {
+  if (axes[0].pos == axes[0].target && axes[1].pos == axes[1].target) {
+    delay(1);
+    return;
+  }
+  stepAxis(axes[0]);
+  stepAxis(axes[1]);
+}
